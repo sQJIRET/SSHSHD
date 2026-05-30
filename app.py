@@ -2,8 +2,12 @@ from flask import Flask, render_template_string, request, jsonify
 from datetime import datetime
 import sqlite3
 import os
+import secrets
 
 app = Flask(__name__)
+
+# СЕКРЕТНЫЙ КЛЮЧ ДЛЯ АДМИНА (ЗАПОМНИ ЭТУ ХУЙНЮ)
+ADMIN_TOKEN = "aspd"  # можешь поменять на любое слово
 
 # ==================== БАЗА ДАННЫХ ====================
 DB_NAME = "residents.db"
@@ -408,7 +412,193 @@ def index():
         year=datetime.now().year
     )
 
+# ==================== АДМИН ПАНЕЛЬ ====================
+@app.route('/admin')
+def admin_panel():
+    """Страница админа с бомжами"""
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.row_factory = sqlite3.Row
+        residents = conn.execute("SELECT * FROM residents ORDER BY id DESC").fetchall()
+    
+    # Генерируем HTML с таблицей бомжей
+    html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <title>Admin Panel — Бомжи СШШД</title>
+        <style>
+            body { font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }
+            table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+            th, td { border: 1px solid #333; padding: 10px; text-align: left; }
+            th { background: #ffb347; color: #000; }
+            .delete-btn { background: #ff4444; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 5px; }
+            .delete-btn:hover { background: #cc0000; }
+            .token-form { margin-bottom: 20px; background: #1a1a2e; padding: 20px; border-radius: 10px; }
+            input { padding: 8px; margin-right: 10px; background: #333; border: none; color: #fff; }
+            button { background: #ffb347; border: none; padding: 8px 15px; cursor: pointer; border-radius: 5px; }
+            .error { color: #ff4444; }
+            .success { color: #00ff00; }
+        </style>
+    </head>
+    <body>
+        <h1>👑 Админ панель СШШД</h1>
+        <div class="token-form">
+            <form method="POST">
+                <input type="text" name="token" placeholder="Введи админ токен" required>
+                <button type="submit">Войти</button>
+            </form>
+        </div>
+    </body>
+    </html>
+    """
+    return html
 
+@app.route('/admin', methods=['POST'])
+def admin_login():
+    token = request.form.get('token')
+    if token != ADMIN_TOKEN:
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><title>Ошибка</title></head>
+        <body style="background:#0a0f1e; color:#fff; padding:20px;">
+            <h1 class="error">❌ НЕПРАВИЛЬНЫЙ ТОКЕН, ЕБЛАН!</h1>
+            <a href="/admin" style="color:#ffb347;">Назад</a>
+        </body>
+        </html>
+        """
+    
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.row_factory = sqlite3.Row
+        residents = conn.execute("SELECT * FROM residents ORDER BY id DESC").fetchall()
+    
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <title>Admin Panel — Удаление бомжей</title>
+        <style>
+            body {{ font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }}
+            table {{ width: 100%; border-collapse: collapse; margin-top: 20px; }}
+            th, td {{ border: 1px solid #333; padding: 10px; text-align: left; }}
+            th {{ background: #ffb347; color: #000; }}
+            .delete-form {{ display: inline; }}
+            .delete-btn {{ background: #ff4444; color: white; border: none; padding: 5px 15px; cursor: pointer; border-radius: 5px; }}
+            .delete-btn:hover {{ background: #cc0000; }}
+            .logout {{ background: #666; padding: 5px 15px; text-decoration: none; color: white; border-radius: 5px; }}
+            .stats {{ margin-bottom: 20px; padding: 10px; background: #1a1a2e; border-radius: 10px; }}
+            .bombaz {{ color: #ff8888; }}
+        </style>
+    </head>
+    <body>
+        <h1>👑 Админ панель — Список бомжей</h1>
+        <div class="stats">
+            <strong>📊 Статистика:</strong> Всего бомжей: {len(residents)}
+            <a href="/admin" style="margin-left: 20px;" class="logout">🚪 Выйти</a>
+            <a href="/" style="margin-left: 10px;" class="logout">🏠 На сайт</a>
+        </div>
+        
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>TG ID</th>
+                    <th>Имя</th>
+                    <th>Школа</th>
+                    <th>Дата реги</th>
+                    <th>Действие</th>
+                </tr>
+            </thead>
+            <tbody>
+    """
+    
+    for r in residents:
+        html += f"""
+                <tr>
+                    <td>{r['id']}</td>
+                    <td>{r['tg_id']}</td>
+                    <td>{r['name']}</td>
+                    <td>{r['school_number']}</td>
+                    <td>{r['created_at']}</td>
+                    <td>
+                        <form class="delete-form" method="POST" action="/admin/delete/{r['id']}" onsubmit="return confirm('Удалить бомжа {r['name']}?');">
+                            <input type="hidden" name="token" value="{ADMIN_TOKEN}">
+                            <button type="submit" class="delete-btn">🗑️ Удалить</button>
+                        </form>
+                    </td>
+                </tr>
+        """
+    
+    html += """
+            </tbody>
+        </table>
+        <p class="bombaz" style="margin-top:20px;">⚠️ Удаление безвозвратно, епта!</p>
+    </body>
+    </html>
+    """
+    return html
+
+@app.route('/admin/delete/<int:resident_id>', methods=['POST'])
+def delete_resident(resident_id):
+    token = request.form.get('token')
+    if token != ADMIN_TOKEN:
+        return "❌ Токен неверный, проваливай!", 403
+    
+    with sqlite3.connect(DB_NAME) as conn:
+        # Сначала получим имя для красивого сообщения
+        resident = conn.execute("SELECT name FROM residents WHERE id = ?", (resident_id,)).fetchone()
+        if resident:
+            conn.execute("DELETE FROM residents WHERE id = ?", (resident_id,))
+            return f"""
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="UTF-8"><meta http-equiv="refresh" content="2;url=/admin">
+            <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
+            </head>
+            <body>
+            <h1 style="color:#00ff00;">✅ Бомж {resident['name']} удалён нахуй!</h1>
+            <p>Перенаправление обратно в админку...</p>
+            </body>
+            </html>
+            """
+        else:
+            return """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="UTF-8"><meta http-equiv="refresh" content="2;url=/admin">
+            <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
+            </head>
+            <body>
+            <h1 style="color:#ff4444;">❌ Такого бомжа уже нет!</h1>
+            </body>
+            </html>
+            """
+
+@app.route('/admin/delete-all', methods=['POST'])
+def delete_all_residents():
+    token = request.form.get('token')
+    if token != ADMIN_TOKEN:
+        return "❌ Токен неверный!", 403
+    
+    with sqlite3.connect(DB_NAME) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM residents").fetchone()[0]
+        conn.execute("DELETE FROM residents")
+    
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="UTF-8"><meta http-equiv="refresh" content="3;url=/admin">
+    <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
+    </head>
+    <body>
+    <h1 style="color:#ff4444;">💀 УДАЛЕНО ВСЕХ БОМЖЕЙ: {count} 💀</h1>
+    <p>Чистота!</p>
+    </body>
+    </html>
+    """
+    
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     app.run(debug=False, host='0.0.0.0', port=port)
