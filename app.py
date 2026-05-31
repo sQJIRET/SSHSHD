@@ -1,33 +1,54 @@
 from flask import Flask, render_template_string, request, jsonify
 from datetime import datetime
-import sqlite3
 import os
-import secrets
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 app = Flask(__name__)
 
-# СЕКРЕТНЫЙ КЛЮЧ ДЛЯ АДМИНА (ЗАПОМНИ ЭТУ ХУЙНЮ)
-ADMIN_TOKEN = "aspd"  # можешь поменять на любое слово
+# ==================== ПОДКЛЮЧЕНИЕ К БД ====================
+DATABASE_URL = os.environ.get('DATABASE_URL')
 
-# ==================== БАЗА ДАННЫХ ====================
-DB_NAME = "residents.db"
-
+def get_db():
+    return psycopg2.connect(DATABASE_URL)
 
 def init_db():
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS residents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tg_id INTEGER UNIQUE,
-                name TEXT NOT NULL,
-                school_number TEXT NOT NULL,
-                role TEXT DEFAULT 'Гражданин',
-                role_key TEXT DEFAULT 'citizen',
-                desc TEXT DEFAULT 'Новый житель штата',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS residents (
+                    id SERIAL PRIMARY KEY,
+                    tg_id BIGINT UNIQUE,
+                    name TEXT NOT NULL,
+                    school_number TEXT,
+                    role TEXT DEFAULT 'Гражданин',
+                    role_key TEXT DEFAULT 'citizen',
+                    description TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            
+            # Добавляем владельцев если нет
+            cur.execute("SELECT COUNT(*) FROM residents WHERE role_key IN ('owner', 'co_owner')")
+            if cur.fetchone()[0] == 0:
+                cur.execute("""
+                    INSERT INTO residents (name, role, role_key, description) VALUES
+                    ('Ярик', 'Владелец', 'owner', 'Главный стратег и лицо СШШД'),
+                    ('Тимоха', 'Со-Владелец', 'co_owner', 'Хелпует Ярику')
+                """)
+            
+            # Добавляем доверенных если нет
+            cur.execute("SELECT COUNT(*) FROM residents WHERE role_key = 'trusted'")
+            if cur.fetchone()[0] == 0:
+                cur.execute("""
+                    INSERT INTO residents (name, role, role_key, description) VALUES
+                    ('Мишаня', 'Доверенный', 'trusted', 'Мишаня'),
+                    ('Анна', 'Доверенный', 'trusted', 'Младший креатор'),
+                    ('Остап', 'Доверенный', 'trusted', 'Краш 109'),
+                    ('Арина', 'Доверенный', 'trusted', 'Креатор Сруналдо')
+                """)
+            
+            conn.commit()
 
 init_db()
 
@@ -35,6 +56,7 @@ init_db()
 BG_GRADIENT = "linear-gradient(135deg, #0a0f1e 0%, #0a1a2a 50%, #0b2b3b 100%)"
 CARD_GRADIENT = "linear-gradient(120deg, rgba(20,30,55,0.95), rgba(10,20,40,0.98))"
 ACCENT_GRADIENT = "linear-gradient(90deg, #ffb347, #ffcc33)"
+ADMIN_TOKEN = os.environ.get('ADMIN_TOKEN', 'aspd')
 
 # ==================== ДАННЫЕ ШТАТА ====================
 STATE_DATA = {
@@ -50,87 +72,254 @@ STATE_DATA = {
     ]
 }
 
-
-# ==================== API ДЛЯ БОТА ====================
+# ==================== API ====================
 @app.route('/api/add_resident', methods=['POST'])
 def add_resident():
     try:
         data = request.get_json()
-
         tg_id = data.get('tg_id')
         name = data.get('name')
         school_number = data.get('school_number')
-
-        if not tg_id or not name or not school_number:
-            return jsonify({"error": "Missing fields"}), 400
-
-        with sqlite3.connect(DB_NAME) as conn:
-            existing = conn.execute("SELECT id FROM residents WHERE tg_id = ?", (tg_id,)).fetchone()
-            if existing:
-                return jsonify({"error": "User already registered"}), 409
-
-            cursor = conn.execute(
-                "INSERT INTO residents (tg_id, name, school_number) VALUES (?, ?, ?)",
-                (tg_id, name, school_number)
-            )
-            resident_id = cursor.lastrowid
-
-        return jsonify({
-            "success": True,
-            "message": f"Житель {name} добавлен!",
-            "resident_id": resident_id
-        }), 200
-
+        role = data.get('role', 'Гражданин')
+        role_key = data.get('role_key', 'citizen')
+        description = data.get('description', 'Новый житель штата')
+        
+        if not name:
+            return jsonify({"error": "Имя обязательно"}), 400
+        
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                if tg_id:
+                    cur.execute("SELECT id FROM residents WHERE tg_id = %s", (tg_id,))
+                    if cur.fetchone():
+                        return jsonify({"error": "User already registered"}), 409
+                
+                cur.execute("""
+                    INSERT INTO residents (tg_id, name, school_number, role, role_key, description)
+                    VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+                """, (tg_id, name, school_number, role, role_key, description))
+                resident_id = cur.fetchone()[0]
+                conn.commit()
+        
+        return jsonify({"success": True, "message": f"{name} добавлен!", "id": resident_id}), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+@app.route('/api/get_residents', methods=['GET'])
+def get_residents():
+    with get_db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM residents ORDER BY id DESC")
+            residents = cur.fetchall()
+    return jsonify(residents)
 
-# ==================== ПОЛУЧАЕМ ЖИТЕЛЕЙ ИЗ БД ====================
-def get_residents_from_db():
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.row_factory = sqlite3.Row
-        residents = conn.execute("""
-            SELECT name, school_number, role, desc, created_at 
-            FROM residents ORDER BY id DESC
-        """).fetchall()
+@app.route('/api/remove_resident', methods=['DELETE'])
+def remove_resident():
+    try:
+        data = request.get_json()
+        admin_token = data.get('admin_token')
+        resident_id = data.get('resident_id')
+        tg_id = data.get('tg_id')
+        
+        if admin_token != ADMIN_TOKEN:
+            return jsonify({"error": "Неверный токен"}), 403
+        
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                if resident_id:
+                    cur.execute("DELETE FROM residents WHERE id = %s RETURNING name", (resident_id,))
+                elif tg_id:
+                    cur.execute("DELETE FROM residents WHERE tg_id = %s RETURNING name", (tg_id,))
+                else:
+                    return jsonify({"error": "Нужен id или tg_id"}), 400
+                
+                deleted = cur.fetchone()
+                if not deleted:
+                    return jsonify({"error": "Не найден"}), 404
+                
+                conn.commit()
+        
+        return jsonify({"success": True, "message": f"Удалён {deleted[0]}"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-    result = []
+@app.route('/api/update_resident', methods=['PUT'])
+def update_resident():
+    try:
+        data = request.get_json()
+        admin_token = data.get('admin_token')
+        resident_id = data.get('resident_id')
+        
+        if admin_token != ADMIN_TOKEN:
+            return jsonify({"error": "Неверный токен"}), 403
+        
+        if not resident_id:
+            return jsonify({"error": "Нужен resident_id"}), 400
+        
+        updates = []
+        params = []
+        
+        for field in ['name', 'school_number', 'role', 'role_key', 'description']:
+            if field in data:
+                updates.append(f"{field} = %s")
+                params.append(data[field])
+        
+        if not updates:
+            return jsonify({"error": "Нет данных для обновления"}), 400
+        
+        params.append(resident_id)
+        with get_db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE residents SET {', '.join(updates)} WHERE id = %s RETURNING name", params)
+                updated = cur.fetchone()
+                conn.commit()
+        
+        return jsonify({"success": True, "message": f"Обновлён {updated[0]}"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+# ==================== АДМИН ПАНЕЛЬ ====================
+@app.route('/admin')
+def admin_panel():
+    with get_db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM residents ORDER BY id DESC")
+            residents = cur.fetchall()
+    
+    html = """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <title>Admin Panel — СШШД</title>
+        <style>
+            body { font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }
+            table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+            th, td { border: 1px solid #333; padding: 10px; text-align: left; }
+            th { background: #ffb347; color: #000; }
+            .delete-btn { background: #ff4444; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 5px; }
+            .delete-btn:hover { background: #cc0000; }
+            .token-form { margin-bottom: 20px; background: #1a1a2e; padding: 20px; border-radius: 10px; }
+            input { padding: 8px; margin-right: 10px; background: #333; border: none; color: #fff; }
+            button { background: #ffb347; border: none; padding: 8px 15px; cursor: pointer; border-radius: 5px; }
+            .error { color: #ff4444; }
+            .success { color: #00ff00; }
+        </style>
+    </head>
+    <body>
+        <h1>👑 Админ панель СШШД</h1>
+        <div class="token-form">
+            <form method="POST">
+                <input type="text" name="token" placeholder="Введи админ токен" required>
+                <button type="submit">Войти</button>
+            </form>
+        </div>
+    </body>
+    </html>
+    """
+    return html
+
+@app.route('/admin', methods=['POST'])
+def admin_login():
+    token = request.form.get('token')
+    if token != ADMIN_TOKEN:
+        return """
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="UTF-8"><title>Ошибка</title></head>
+        <body style="background:#0a0f1e; color:#fff; padding:20px;">
+            <h1 class="error">❌ НЕПРАВИЛЬНЫЙ ТОКЕН!</h1>
+            <a href="/admin" style="color:#ffb347;">Назад</a>
+        </body>
+        </html>
+        """
+    
+    with get_db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM residents ORDER BY id DESC")
+            residents = cur.fetchall()
+    
+    html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta charset="UTF-8">
+        <title>Admin Panel — Управление</title>
+        <style>
+            body {{ font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }}
+            table {{ width: 100%; border-collapse: collapse; margin-top: 20px; }}
+            th, td {{ border: 1px solid #333; padding: 10px; text-align: left; }}
+            th {{ background: #ffb347; color: #000; }}
+            .delete-btn {{ background: #ff4444; color: white; border: none; padding: 5px 15px; cursor: pointer; border-radius: 5px; }}
+            .delete-btn:hover {{ background: #cc0000; }}
+            .logout {{ background: #666; padding: 5px 15px; text-decoration: none; color: white; border-radius: 5px; }}
+            .stats {{ margin-bottom: 20px; padding: 10px; background: #1a1a2e; border-radius: 10px; }}
+        </style>
+    </head>
+    <body>
+        <h1>👑 Админ панель</h1>
+        <div class="stats">
+            <strong>📊 Статистика:</strong> Всего: {len(residents)}
+            <a href="/admin" style="margin-left: 20px;" class="logout">🚪 Выйти</a>
+            <a href="/" style="margin-left: 10px;" class="logout">🏠 На сайт</a>
+        </div>
+        
+        <table>
+            <thead>
+                <tr><th>ID</th><th>TG ID</th><th>Имя</th><th>Школа</th><th>Роль</th><th>Описание</th><th>Действие</th></tr>
+            </thead>
+            <tbody>
+    """
+    
     for r in residents:
-        result.append({
-            "name": r["name"],
-            "school": r["school_number"],
-            "role": r["role"],
-            "role_key": "citizen",
-            "desc": r["desc"] if r["desc"] else f"Житель школы {r['school_number']}",
-            "created_at": r["created_at"]
-        })
-    return result
+        html += f"""
+            <tr>
+                <td>{r['id']}</td>
+                <td>{r['tg_id'] or '-'}</td>
+                <td>{r['name']}</td>
+                <td>{r['school_number'] or '-'}</td>
+                <td>{r['role']}</td>
+                <td>{r['description'] or '-'}</td>
+                <td>
+                    <form class="delete-form" method="POST" action="/admin/delete/{r['id']}" onsubmit="return confirm('Удалить?');">
+                        <input type="hidden" name="token" value="{ADMIN_TOKEN}">
+                        <button type="submit" class="delete-btn">🗑️ Удалить</button>
+                    </form>
+                </td>
+            </tr>
+        """
+    
+    html += """
+            </tbody>
+        </table>
+    </body>
+    </html>
+    """
+    return html
 
-
-# ==================== ОСНОВНЫЕ ЖИТЕЛИ ====================
-COMMAND_RESIDENTS = [
-    {"name": "Ярик", "role": "Владелец", "role_key": "owner", "desc": "Главный стратег и лицо СШШД"},
-    {"name": "Тимоха", "role": "Со-Владелец", "role_key": "co_owner", "desc": "Хелпует Ярику"},
-    {"name": "Мишаня", "role": "Доверенный", "role_key": "trusted", "desc": "Мишаня"},
-    {"name": "Анна", "role": "Доверенный", "role_key": "trusted", "desc": "Младший креатор"},
-    {"name": "Остап", "role": "Доверенный", "role_key": "trusted", "desc": "Краш 109"},
-    {"name": "Арина", "role": "Доверенный", "role_key": "trusted", "desc": "Креатор Сруналдо"}
-]
-
-
-# ==================== ПОДСЧЕТ ЦИФР ====================
-def get_real_counts():
-    trusted_count = len([r for r in COMMAND_RESIDENTS if r.get('role_key') == 'trusted'])
-
-    with sqlite3.connect(DB_NAME) as conn:
-        citizens_count = conn.execute("SELECT COUNT(*) FROM residents").fetchone()[0]
-
-    return {
-        "trusted": trusted_count,
-        "citizens": citizens_count,
-        "total": len(COMMAND_RESIDENTS) + citizens_count
-    }
-
+@app.route('/admin/delete/<int:resident_id>', methods=['POST'])
+def delete_resident(resident_id):
+    token = request.form.get('token')
+    if token != ADMIN_TOKEN:
+        return "❌ Токен неверный!", 403
+    
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM residents WHERE id = %s RETURNING name", (resident_id,))
+            deleted = cur.fetchone()
+            conn.commit()
+    
+    return f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="UTF-8"><meta http-equiv="refresh" content="2;url=/admin">
+    <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
+    </head>
+    <body>
+    <h1 style="color:#00ff00;">✅ Удалён {deleted[0] if deleted else 'кто-то'}</h1>
+    </body>
+    </html>
+    """
 
 # ==================== HTML ШАБЛОН ====================
 HTML_TEMPLATE = """
@@ -162,16 +351,6 @@ HTML_TEMPLATE = """
             font-size: 2.5rem;
             margin-bottom: 0.5rem;
         }
-        .school-badge {
-            display: inline-block;
-            background: rgba(255,215,0,0.2);
-            padding: 0.3rem 1rem;
-            border-radius: 50px;
-            margin: 1rem 0;
-            font-size: 1.2rem;
-            border: 1px solid #ffd700;
-        }
-        .school-badge span { color: #ffd700; font-weight: bold; font-size: 1.5rem; }
         .tg-button {
             display: inline-block;
             background: #1f8a4c;
@@ -245,7 +424,7 @@ HTML_TEMPLATE = """
         .section h2 { border-left: 4px solid #ffd700; padding-left: 1rem; margin-bottom: 1rem; }
         .residents-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
             gap: 1rem;
             margin-top: 1rem;
         }
@@ -256,16 +435,16 @@ HTML_TEMPLATE = """
             transition: transform 0.2s;
         }
         .resident-card:hover { transform: translateX(5px); background: rgba(255,255,255,0.1); }
-        .resident-name { font-size: 1.1rem; font-weight: bold; margin-bottom: 0.3rem; }
+        .resident-name { font-size: 1.2rem; font-weight: bold; margin-bottom: 0.3rem; }
         .resident-school { font-size: 0.7rem; color: #ffd966; margin-bottom: 5px; }
-        .resident-desc { font-size: 0.75rem; color: #aaa; }
+        .resident-desc { font-size: 0.8rem; color: #aaa; line-height: 1.3; }
         .role-badge {
             display: inline-block;
             background: rgba(255,215,0,0.2);
-            padding: 2px 8px;
+            padding: 2px 10px;
             border-radius: 20px;
             font-size: 0.7rem;
-            margin-bottom: 5px;
+            margin-bottom: 8px;
         }
         .resident-tg-badge { font-size: 0.65rem; color: #1f8a4c; margin-top: 5px; }
         .achievements-list { list-style: none; padding-left: 0; }
@@ -288,17 +467,17 @@ HTML_TEMPLATE = """
         </div>
 
         <div class="stats-grid">
-            <div class="stat-card"><div class="stat-number">Ярик</div><div class="stat-label">Основатель</div></div>
-            <div class="stat-card"><div class="stat-number">Тимоха</div><div class="stat-label">Со-Владелец</div></div>
-            <div class="stat-card"><div class="stat-number">🧐 {{ counts.trusted }}</div><div class="stat-label">Доверенные</div></div>
-            <div class="stat-card"><div class="stat-number">👥 {{ counts.citizens }}</div><div class="stat-label">Граждане</div></div>
+            <div class="stat-card"><div class="stat-number">👑 2</div><div class="stat-label">Владельцы</div></div>
+            <div class="stat-card"><div class="stat-number">⭐ {{ counts.trusted }}</div><div class="stat-label">Доверенные</div></div>
+            <div class="stat-card"><div class="stat-number">👤 {{ counts.citizens }}</div><div class="stat-label">Граждане</div></div>
+            <div class="stat-card"><div class="stat-number">📦 {{ counts.total }}</div><div class="stat-label">Всего</div></div>
         </div>
 
         <div class="section"><h2>📖 История СШШД</h2><p>{{ state.history }}</p></div>
         <div class="section"><h2>🏆 Достижения</h2><ul class="achievements-list">{% for ach in state.achievements %}<li>✅ {{ ach }}</li>{% endfor %}</ul></div>
 
         <div class="search-section">
-            <div class="search-box"><input type="text" id="searchInput" placeholder="🔍 Поиск по имени, школе..." onkeyup="filterResidents()"></div>
+            <div class="search-box"><input type="text" id="searchInput" placeholder="🔍 Поиск по имени, школе, роли..." onkeyup="filterResidents()"></div>
             <div class="filters">
                 <button class="filter-btn active" data-role="all" onclick="setFilter('all')">🎯 Все</button>
                 <button class="filter-btn" data-role="owner" onclick="setFilter('owner')">👑 Владельцы</button>
@@ -312,20 +491,22 @@ HTML_TEMPLATE = """
         <div class="section">
             <h2>👥 Граждане СШШД</h2>
             <div class="residents-grid" id="residentsGrid">
-                {% for r in command_residents %}
-                <div class="resident-card" data-name="{{ r.name|lower }}" data-role="{{ r.role_key }}">
-                    <div class="role-badge">{% if r.role_key == 'owner' %}👑 {{ r.role }}{% elif r.role_key == 'co_owner' %}🤑 {{ r.role }}{% elif r.role_key == 'trusted' %}⭐ {{ r.role }}{% else %}👤 {{ r.role }}{% endif %}</div>
+                {% for r in residents %}
+                <div class="resident-card" data-name="{{ r.name|lower }}" data-role="{{ r.role_key }}" data-school="{{ r.school_number|lower or '' }}">
+                    <div class="role-badge">
+                        {% if r.role_key == 'owner' %}👑 {{ r.role }}
+                        {% elif r.role_key == 'co_owner' %}🤑 {{ r.role }}
+                        {% elif r.role_key == 'trusted' %}⭐ {{ r.role }}
+                        {% else %}👤 {{ r.role }}{% endif %}
+                    </div>
                     <div class="resident-name">{{ r.name }}</div>
-                    <div class="resident-desc">{{ r.desc }}</div>
-                </div>
-                {% endfor %}
-                {% for r in db_residents %}
-                <div class="resident-card" data-name="{{ r.name|lower }}" data-role="{{ r.role_key }}" data-school="{{ r.school }}">
-                    <div class="role-badge">👤 {{ r.role }}</div>
-                    <div class="resident-name">{{ r.name }}</div>
-                    <div class="resident-school">🏫 Школа {{ r.school }}</div>
-                    <div class="resident-desc">{{ r.desc }}</div>
+                    {% if r.school_number %}
+                    <div class="resident-school">🏫 Школа {{ r.school_number }}</div>
+                    {% endif %}
+                    <div class="resident-desc">{{ r.description or '' }}</div>
+                    {% if r.tg_id %}
                     <div class="resident-tg-badge">✅ Зарегистрирован через TG</div>
+                    {% endif %}
                 </div>
                 {% endfor %}
             </div>
@@ -374,17 +555,23 @@ HTML_TEMPLATE = """
             cards.forEach(card => {
                 const name = card.getAttribute('data-name');
                 const role = card.getAttribute('data-role');
-                const school = card.getAttribute('data-school') || '';
+                const school = card.getAttribute('data-school');
 
                 let matchesFilter = false;
                 if (currentFilter === 'all') matchesFilter = true;
                 else if (currentFilter === 'owner') matchesFilter = (role === 'owner' || role === 'co_owner');
                 else matchesFilter = (role === currentFilter);
 
-                let matchesSearch = currentSearch === '' || name.includes(currentSearch) || school.includes(currentSearch);
+                let matchesSearch = currentSearch === '' || 
+                    (name && name.includes(currentSearch)) || 
+                    (school && school.includes(currentSearch));
 
-                if (matchesFilter && matchesSearch) { card.style.display = 'block'; visibleCount++; }
-                else { card.style.display = 'none'; }
+                if (matchesFilter && matchesSearch) { 
+                    card.style.display = 'block'; 
+                    visibleCount++; 
+                } else { 
+                    card.style.display = 'none'; 
+                }
             });
 
             document.getElementById('resultsCount').innerHTML = '🔍 Найдено: ' + visibleCount + ' человек';
@@ -395,210 +582,28 @@ HTML_TEMPLATE = """
 </html>
 """
 
-
 @app.route('/')
 def index():
-    db_residents = get_residents_from_db()
-    counts = get_real_counts()
+    with get_db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("SELECT * FROM residents ORDER BY CASE role_key WHEN 'owner' THEN 1 WHEN 'co_owner' THEN 2 WHEN 'trusted' THEN 3 ELSE 4 END, id DESC")
+            residents = cur.fetchall()
+    
+    owners = len([r for r in residents if r['role_key'] in ['owner', 'co_owner']])
+    trusted = len([r for r in residents if r['role_key'] == 'trusted'])
+    citizens = len([r for r in residents if r['role_key'] == 'citizen'])
+    
     return render_template_string(
         HTML_TEMPLATE,
         state=STATE_DATA,
-        command_residents=COMMAND_RESIDENTS,
-        db_residents=db_residents,
-        counts=counts,
+        residents=residents,
+        counts={"owners": owners, "trusted": trusted, "citizens": citizens, "total": len(residents)},
         bg_gradient=BG_GRADIENT,
         card_gradient=CARD_GRADIENT,
         accent_gradient=ACCENT_GRADIENT,
         year=datetime.now().year
     )
 
-# ==================== АДМИН ПАНЕЛЬ ====================
-@app.route('/admin')
-def admin_panel():
-    """Страница админа с бомжами"""
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.row_factory = sqlite3.Row
-        residents = conn.execute("SELECT * FROM residents ORDER BY id DESC").fetchall()
-    
-    # Генерируем HTML с таблицей бомжей
-    html = """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="UTF-8">
-        <title>Admin Panel — Бомжи СШШД</title>
-        <style>
-            body { font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }
-            table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-            th, td { border: 1px solid #333; padding: 10px; text-align: left; }
-            th { background: #ffb347; color: #000; }
-            .delete-btn { background: #ff4444; color: white; border: none; padding: 5px 10px; cursor: pointer; border-radius: 5px; }
-            .delete-btn:hover { background: #cc0000; }
-            .token-form { margin-bottom: 20px; background: #1a1a2e; padding: 20px; border-radius: 10px; }
-            input { padding: 8px; margin-right: 10px; background: #333; border: none; color: #fff; }
-            button { background: #ffb347; border: none; padding: 8px 15px; cursor: pointer; border-radius: 5px; }
-            .error { color: #ff4444; }
-            .success { color: #00ff00; }
-        </style>
-    </head>
-    <body>
-        <h1>👑 Админ панель СШШД</h1>
-        <div class="token-form">
-            <form method="POST">
-                <input type="text" name="token" placeholder="Введи админ токен" required>
-                <button type="submit">Войти</button>
-            </form>
-        </div>
-    </body>
-    </html>
-    """
-    return html
-
-@app.route('/admin', methods=['POST'])
-def admin_login():
-    token = request.form.get('token')
-    if token != ADMIN_TOKEN:
-        return """
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="UTF-8"><title>Ошибка</title></head>
-        <body style="background:#0a0f1e; color:#fff; padding:20px;">
-            <h1 class="error">❌ НЕПРАВИЛЬНЫЙ ТОКЕН, ЕБЛАН!</h1>
-            <a href="/admin" style="color:#ffb347;">Назад</a>
-        </body>
-        </html>
-        """
-    
-    with sqlite3.connect(DB_NAME) as conn:
-        conn.row_factory = sqlite3.Row
-        residents = conn.execute("SELECT * FROM residents ORDER BY id DESC").fetchall()
-    
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="UTF-8">
-        <title>Admin Panel — Удаление бомжей</title>
-        <style>
-            body {{ font-family: monospace; background: #0a0f1e; color: #fff; padding: 20px; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 20px; }}
-            th, td {{ border: 1px solid #333; padding: 10px; text-align: left; }}
-            th {{ background: #ffb347; color: #000; }}
-            .delete-form {{ display: inline; }}
-            .delete-btn {{ background: #ff4444; color: white; border: none; padding: 5px 15px; cursor: pointer; border-radius: 5px; }}
-            .delete-btn:hover {{ background: #cc0000; }}
-            .logout {{ background: #666; padding: 5px 15px; text-decoration: none; color: white; border-radius: 5px; }}
-            .stats {{ margin-bottom: 20px; padding: 10px; background: #1a1a2e; border-radius: 10px; }}
-            .bombaz {{ color: #ff8888; }}
-        </style>
-    </head>
-    <body>
-        <h1>👑 Админ панель — Список бомжей</h1>
-        <div class="stats">
-            <strong>📊 Статистика:</strong> Всего бомжей: {len(residents)}
-            <a href="/admin" style="margin-left: 20px;" class="logout">🚪 Выйти</a>
-            <a href="/" style="margin-left: 10px;" class="logout">🏠 На сайт</a>
-        </div>
-        
-        <table>
-            <thead>
-                <tr>
-                    <th>ID</th>
-                    <th>TG ID</th>
-                    <th>Имя</th>
-                    <th>Школа</th>
-                    <th>Дата реги</th>
-                    <th>Действие</th>
-                </tr>
-            </thead>
-            <tbody>
-    """
-    
-    for r in residents:
-        html += f"""
-                <tr>
-                    <td>{r['id']}</td>
-                    <td>{r['tg_id']}</td>
-                    <td>{r['name']}</td>
-                    <td>{r['school_number']}</td>
-                    <td>{r['created_at']}</td>
-                    <td>
-                        <form class="delete-form" method="POST" action="/admin/delete/{r['id']}" onsubmit="return confirm('Удалить бомжа {r['name']}?');">
-                            <input type="hidden" name="token" value="{ADMIN_TOKEN}">
-                            <button type="submit" class="delete-btn">🗑️ Удалить</button>
-                        </form>
-                    </td>
-                </tr>
-        """
-    
-    html += """
-            </tbody>
-        </table>
-        <p class="bombaz" style="margin-top:20px;">⚠️ Удаление безвозвратно, епта!</p>
-    </body>
-    </html>
-    """
-    return html
-
-@app.route('/admin/delete/<int:resident_id>', methods=['POST'])
-def delete_resident(resident_id):
-    token = request.form.get('token')
-    if token != ADMIN_TOKEN:
-        return "❌ Токен неверный, проваливай!", 403
-    
-    with sqlite3.connect(DB_NAME) as conn:
-        # Сначала получим имя для красивого сообщения
-        resident = conn.execute("SELECT name FROM residents WHERE id = ?", (resident_id,)).fetchone()
-        if resident:
-            conn.execute("DELETE FROM residents WHERE id = ?", (resident_id,))
-            return f"""
-            <!DOCTYPE html>
-            <html>
-            <head><meta charset="UTF-8"><meta http-equiv="refresh" content="2;url=/admin">
-            <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
-            </head>
-            <body>
-            <h1 style="color:#00ff00;">✅ Бомж {resident['name']} удалён нахуй!</h1>
-            <p>Перенаправление обратно в админку...</p>
-            </body>
-            </html>
-            """
-        else:
-            return """
-            <!DOCTYPE html>
-            <html>
-            <head><meta charset="UTF-8"><meta http-equiv="refresh" content="2;url=/admin">
-            <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
-            </head>
-            <body>
-            <h1 style="color:#ff4444;">❌ Такого бомжа уже нет!</h1>
-            </body>
-            </html>
-            """
-
-@app.route('/admin/delete-all', methods=['POST'])
-def delete_all_residents():
-    token = request.form.get('token')
-    if token != ADMIN_TOKEN:
-        return "❌ Токен неверный!", 403
-    
-    with sqlite3.connect(DB_NAME) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM residents").fetchone()[0]
-        conn.execute("DELETE FROM residents")
-    
-    return f"""
-    <!DOCTYPE html>
-    <html>
-    <head><meta charset="UTF-8"><meta http-equiv="refresh" content="3;url=/admin">
-    <style>body{{background:#0a0f1e; color:#fff; padding:20px; font-family:monospace;}}</style>
-    </head>
-    <body>
-    <h1 style="color:#ff4444;">💀 УДАЛЕНО ВСЕХ БОМЖЕЙ: {count} 💀</h1>
-    <p>Чистота!</p>
-    </body>
-    </html>
-    """
-    
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
     app.run(debug=False, host='0.0.0.0', port=port)
